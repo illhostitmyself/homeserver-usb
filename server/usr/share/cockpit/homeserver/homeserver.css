@@ -18,6 +18,9 @@ pre { background: #f0f0f0; padding: 1rem; max-height: 24rem; overflow: auto; whi
 .app.removing .name::after { content: " (removing)"; color: #c9190b; font-weight: 400; }
 label { display: block; margin: 0.6rem 0 0.3rem; }
 .row { display: flex; gap: 0.7rem; flex-wrap: wrap; }
+.row + .row { margin-top: 0.7rem; }
+/* .row's display: flex would otherwise beat the hidden attribute. */
+[hidden] { display: none !important; }
 .look { display: grid; grid-template-columns: max-content 1fr; gap: 0.7rem 1rem; align-items: center; max-width: 36rem; margin-bottom: 1rem; }
 .look label { margin: 0; }
 .look input[type=text], .look select { font-size: 1rem; padding: 0.45rem; border: 1px solid #8a8d90; border-radius: 4px; }
