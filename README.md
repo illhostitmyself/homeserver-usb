@@ -35,6 +35,9 @@ Radarr and Chaptarr add qBittorrent if no downloader is ticked). Homepage is alw
 | qBittorrent | Torrent downloader |
 | [SABnzbd](https://sabnzbd.org) | Usenet downloader; you add your own Usenet provider |
 | [Tailscale](https://tailscale.com) | The dashboard and apps from your phone or laptop away from home, with a free Tailscale account and no router changes. Not ticked by default; the Apps page shows the link to connect it |
+| [Prometheus](https://prometheus.io) | Monitoring (not ticked by default): measures the server (Node Exporter), every container (cAdvisor) and the installed Sonarr, Radarr, Prowlarr, Bazarr and SABnzbd ([exportarr](https://github.com/onedr0p/exportarr)) every 30 seconds, keeping 30 days (at most 2 GB). Port 9091, because 9090 is Cockpit |
+| [Grafana](https://grafana.com) | Charts on port 3000, signed in with your name and password: a plain-words Home Server dashboard first, plus Node Exporter Full and the exportarr dashboard |
+| [Alertmanager](https://prometheus.io/docs/alerting/latest/alertmanager/) | Sends a Discord message when an app stops answering, a disk is over 85% or 95% full, or memory runs low. Paste a Discord webhook link on the Apps page; until then alerts only show on port 9093 |
 
 Always installed: [Cockpit](https://cockpit-project.org) for server settings (port 9090: updates,
 disks, restart, shut down), a **Home Server apps** page in Cockpit for app updates, and automatic
@@ -218,6 +221,15 @@ the same account, and open `http://homeserver/` (or the `100.x.y.z` address the 
 anywhere. The dashboard tiles follow whatever address the dashboard was opened with. **Disconnect**
 logs the server out of Tailscale.
 
+## Alerts
+
+With Alertmanager installed, the Apps page has an **Alerts on Discord** section. Create a webhook in
+a Discord channel (channel settings, Integrations, Webhooks, New Webhook, Copy Webhook URL), paste the
+link and click **Save**; **Send a test message** checks it straight away. The link is saved in
+`/srv/appdata/alertmanager/config/discord_webhook` and never shown again on the page. Critical alerts
+(an app not answering for 5 minutes, a disk over 95%) repeat every 4 hours while they last; warnings
+(a disk over 85%, less than 10% memory free) once a day.
+
 ## Security notes
 
 This is meant for a home network. The dashboard has no login, and everything uses plain HTTP.
@@ -228,8 +240,12 @@ The app catalog runs as root on every server, so servers only accept a catalog s
 Home Server key, and never one older than what they have. That key is kept offline, not on GitHub;
 taking over the repository isn't enough to push code to servers. Cockpit's app update button can
 run without administrative access because of one sudo rule
-(`/etc/sudoers.d/homeserver-catalog`) that allows exactly `catalog.sh update`, `apps`, `look` and
-`remote status|logout`; the first two only use signed releases.
+(`/etc/sudoers.d/homeserver-catalog`) that allows exactly `catalog.sh update`, `apps`, `look`,
+`remote status|logout` and `alerts status|set|test`; the first two only use signed releases.
+
+Prometheus (9091), Alertmanager (9093) and Node Exporter (9100) have no login, like in most homelab
+setups: anyone on the home network can read the measurements or silence an alert. Grafana asks for
+your name and password.
 
 ## Known issues
 

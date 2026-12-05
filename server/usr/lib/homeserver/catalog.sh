@@ -7,6 +7,8 @@
 #   catalog.sh apps         add and remove apps (run as root; stdin: password, then the apps wanted)
 #   catalog.sh look         change the dashboard's title, theme, color and picture (run as root; JSON on stdin)
 #   catalog.sh remote status|logout   Tailscale: JSON {"state", "login", "name", "ips"} or disconnect (as root)
+#   catalog.sh alerts status|set|test  Alertmanager's Discord webhook: JSON {"installed", "discord"}, save the
+#                           URL on stdin (empty stops sending) or send a test message (as root)
 # The release is catalog.tar.gz + catalog.tar.gz.sig on the repo's "catalog" release (also together in
 # catalog.bundle.tar, so a cached download can't pair one release's file with another's), signed with a
 # key that never leaves the maintainer's machine. /etc/homeserver/catalog-url (or homeserver.catalog=
@@ -121,8 +123,34 @@ print(json.dumps({"state": d.get("BackendState"), "login": d.get("AuthURL") or "
       *) echo "usage: catalog.sh remote status|logout" >&2; exit 2 ;;
     esac
     ;;
+  alerts)
+    webhook=/srv/appdata/alertmanager/config/discord_webhook
+    case ${2:-} in
+      status)
+        installed=false discord=false
+        grep -q '^APPS=.*\balertmanager\b' /etc/homeserver/homeserver.env 2>/dev/null && installed=true
+        [[ -s $webhook ]] && discord=true
+        printf '{"installed": %s, "discord": %s}\n' "$installed" "$discord"
+        ;;
+      set)
+        lock
+        grep -q '"alerts"' "$installed/setup.py" 2>/dev/null ||
+          { echo "This app catalog can't send alerts. Update the apps first." >&2; exit 1; }
+        python3 "$installed/setup.py" --root / alerts
+        ;;
+      test)
+        [[ -s $webhook ]] || { echo "No Discord webhook saved yet" >&2; exit 1; }
+        # The URL goes to curl on stdin, not on its command line: it's a password.
+        printf 'url = "%s"\n' "$(< "$webhook")" | curl -fs --max-time 30 -K - -H 'Content-Type: application/json' \
+          -d "{\"content\": \"Test message from Home Server $(hostname). Alerts about this server will show up here.\"}" \
+          >/dev/null 2>&1 || { echo "Discord didn't take the message. Check the webhook link." >&2; exit 1; }
+        echo "Sent. Check the Discord channel."
+        ;;
+      *) echo "usage: catalog.sh alerts status|set|test" >&2; exit 2 ;;
+    esac
+    ;;
   *)
-    sed -n '2,9p' "$0" >&2
+    sed -n '2,11p' "$0" >&2
     exit 2
     ;;
 esac

@@ -209,6 +209,7 @@ applyButton.addEventListener("click", () => {
           setBusy(false);
           loadApps();
           loadRemote();
+          loadAlerts();
         })
         .catch(() => {
           setBusy(false);
@@ -358,7 +359,52 @@ document.getElementById("remote-logout").addEventListener("click", () => {
     .catch(e => { remoteError.hidden = false; remoteError.textContent = e.message || String(e); });
 });
 
+// Alerts: shown when Alertmanager is installed. The webhook link is a password, so the page only learns
+// whether one is saved, never the link itself.
+const alerts = document.getElementById("alerts");
+const alertsUrl = document.getElementById("alerts-url");
+const alertsMessage = document.getElementById("alerts-message");
+
+function loadAlerts() {
+  cockpit.spawn(["/usr/bin/sudo", "-n", catalog, "alerts", "status"], { err: "message" })
+    .then(out => {
+      const s = JSON.parse(out);
+      alerts.hidden = !s.installed;
+      document.getElementById("alerts-status").textContent = s.discord
+        ? "Alerts go to Discord. Paste a new link to change the channel."
+        : "Alerts aren't sent anywhere yet.";
+      document.getElementById("alerts-actions").hidden = !s.discord;
+    })
+    .catch(() => { alerts.hidden = true; });
+}
+
+function alertsCommand(action, input) {
+  alertsMessage.hidden = false;
+  alertsMessage.className = "status";
+  alertsMessage.textContent = action === "test" ? "Sending..." : "Saving...";
+  alerts.querySelectorAll("button").forEach(b => { b.disabled = true; });
+  return cockpit.spawn(["/usr/bin/sudo", "-n", catalog, "alerts", action], { err: "message" }).input(input)
+    .then(out => { alertsMessage.textContent = out.trim(); alertsUrl.value = ""; })
+    .catch(e => { alertsMessage.className = "error"; alertsMessage.textContent = e.message || String(e); })
+    .finally(() => { alerts.querySelectorAll("button").forEach(b => { b.disabled = false; }); loadAlerts(); });
+}
+
+document.getElementById("alerts-save").addEventListener("click", () => {
+  if (!alertsUrl.value.trim()) {
+    alertsMessage.hidden = false;
+    alertsMessage.className = "error";
+    alertsMessage.textContent = "Paste the webhook link first.";
+    return;
+  }
+  alertsCommand("set", alertsUrl.value.trim() + "\n");
+});
+document.getElementById("alerts-test").addEventListener("click", () => alertsCommand("test", ""));
+document.getElementById("alerts-stop").addEventListener("click", () => {
+  if (window.confirm("Stop sending alerts to Discord?")) alertsCommand("set", "\n");
+});
+
 check();
 loadApps();
 loadLook();
 loadRemote();
+loadAlerts();

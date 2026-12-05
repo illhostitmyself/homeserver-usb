@@ -6,6 +6,7 @@
   apps.py store           JSON for the Cockpit page: every app, and which are installed
   apps.py plan APP...     JSON: what installing exactly these apps (plus what they need) adds and removes
   apps.py resolve APP...  the apps to install for these, space-separated (for apps.sh)
+  apps.py profiles APP... the Compose profiles these installed apps turn on, comma-separated
   apps.py names APP...    their display names, comma-separated
 """
 import json
@@ -43,6 +44,14 @@ def resolve(cat, picked):
                 apps.update(one_of["add"])
         changed = apps != before
     return sorted(a for a in apps if a in cat["apps"] and not cat["apps"][a].get("system"))
+
+
+def profiles(cat, apps):
+    """Each app's own profile (the shared folder is Samba, not a container), plus the ones in
+    "together" whose apps are all installed, such as Sonarr's exporter when Prometheus is there too."""
+    apps = set(apps)
+    own = sorted(a for a in apps if a != "files")
+    return own + sorted(p for p, need in cat.get("together", {}).items() if apps.issuperset(need))
 
 
 def installed(root="/"):
@@ -106,7 +115,7 @@ def installer(cat, out):
 if __name__ == "__main__":
     cmd, args = (sys.argv[1], sys.argv[2:]) if len(sys.argv) > 1 else ("", [])
     cat = load()
-    unknown = [a for a in args if a not in cat["apps"]] if cmd in ("plan", "resolve", "names") else []
+    unknown = [a for a in args if a not in cat["apps"]] if cmd in ("plan", "resolve", "names", "profiles") else []
     if unknown:
         sys.exit("unknown app: " + " ".join(unknown))
     if cmd == "installer" and len(args) == 1:
@@ -117,6 +126,8 @@ if __name__ == "__main__":
         print(json.dumps(plan(cat, args)))
     elif cmd == "resolve":
         print(" ".join(resolve(cat, args)))
+    elif cmd == "profiles":
+        print(",".join(profiles(cat, args)))
     elif cmd == "names":
         print(", ".join(cat["apps"][a]["name"] for a in args))
     else:

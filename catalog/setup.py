@@ -9,6 +9,8 @@ every step is safe to repeat, and also undoes the links to apps that were remove
   setup.py --root DIR dashboard  write the Homepage config
   setup.py --root DIR look       save the dashboard's title, theme, color and background picture (JSON on
                                  stdin, from the Cockpit page), then write the Homepage config
+  setup.py --root DIR alerts     save the Discord webhook URL for Alertmanager (one line on stdin, from the
+                                 Cockpit page; empty stops sending), then reload Alertmanager
 
 DIR is the installed system's root: the new disk during install, / afterwards. Every app gets the
 name and password typed in the installer (or on the Cockpit page), read from DIR/etc/homeserver/password.
@@ -32,6 +34,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+import apps as catalog
 
 JF_AUTH = 'MediaBrowser Client="homeserver-setup", Device="server", DeviceId="homeserver-setup", Version="1.0"'
 
@@ -275,7 +279,9 @@ def prepare(ctx):
     ctx.own(ctx.srv, ctx.data, ctx.data / "torrents", ctx.data / "usenet", ctx.data / "usenet/complete", ctx.data / "media")
     for d in ("homepage", "filebrowser/database", "filebrowser/config", "jellyfin", "seerr", "bazarr/config",
               "audiobookshelf/config", "audiobookshelf/metadata", "sabnzbd", "recyclarr", "qbittorrent/qBittorrent",
-              "tailscale",
+              "tailscale", "prometheus/config", "prometheus/data", "grafana/data", "grafana/dashboards",
+              "grafana/provisioning/datasources", "grafana/provisioning/dashboards", "alertmanager/config",
+              "alertmanager/data",
               *ARRS):
         ctx.mkdir(ctx.appdata / d)
     ctx.own(ctx.appdata / "filebrowser", ctx.appdata / "qbittorrent", ctx.appdata / "bazarr",
@@ -307,9 +313,262 @@ def prepare(ctx):
         ctx.write(ctx.appdata / "recyclarr/recyclarr.yml", recyclarr_config(ctx.secrets, ctx.apps))
         (ctx.appdata / "recyclarr/recyclarr.yml").chmod(0o600)
 
+    monitoring(ctx)
+
     write_env(ctx.etc / "compose.env", {"PUID": ctx.uid, "PGID": ctx.gid, "TZ": timezone(ctx.root),
                                         "HOMESERVER_HOST": ctx.host}, 0o644)
+    # Profiles that need two apps (an arr's exporter needs Prometheus too) follow the installed apps,
+    # whichever installer or catalog wrote this file.
+    env = ctx.etc / "homeserver.env"
+    profiles = ",".join(catalog.profiles(catalog.load(), ctx.apps))
+    text = re.sub(r'^COMPOSE_PROFILES=.*$', f'COMPOSE_PROFILES="{profiles}"', env.read_text(), flags=re.M)
+    if text != env.read_text():
+        env.write_text(text)
     dashboard(ctx)
+
+
+# --- monitoring ----------------------------------------------------------------------------
+
+# Each arr's exporter (compose.yaml exportarr-<app>) and its port.
+EXPORTERS = {"sonarr": 9707, "radarr": 9708, "prowlarr": 9710, "sabnzbd": 9711, "bazarr": 9712}
+# Downloaded at these exact versions and provisioned as they are; both pick the Prometheus data source
+# themselves. The folder holds only these and home-server.json; anything else in it is removed.
+DASHBOARDS = {
+    "node-exporter-full-46.json": "https://grafana.com/api/dashboards/1860/revisions/46/download",
+    "exportarr-2.3.0.json": "https://raw.githubusercontent.com/onedr0p/exportarr/v2.3.0/examples/grafana/dashboard2.json",
+}
+DISKS = 'fstype!~"tmpfs|ramfs|squashfs|overlay|nsfs|devtmpfs"'
+GENERATED = "# Written by Home Server: replaced on every update.\n"
+
+# The video's two alerts (an app stops answering, a disk fills up) plus a full disk and low memory.
+ALERT_RULES = GENERATED + """groups:
+  - name: home-server
+    rules:
+      - alert: InstanceDown
+        expr: up == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.job }} on {{ $labels.instance }} stopped answering"
+
+      - alert: DiskUsageHigh
+        expr: 100 * (1 - node_filesystem_avail_bytes{DISKS} / node_filesystem_size_bytes{DISKS}) > 85
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Disk {{ $labels.mountpoint }} on {{ $labels.instance }} is over 85% full"
+
+      - alert: DiskFull
+        expr: 100 * (1 - node_filesystem_avail_bytes{DISKS} / node_filesystem_size_bytes{DISKS}) > 95
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Disk {{ $labels.mountpoint }} on {{ $labels.instance }} is over 95% full"
+
+      - alert: MemoryLow
+        expr: 100 * node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 10
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} has less than 10% of its memory free"
+""".replace("{DISKS}", "{" + DISKS + "}")
+
+
+def prometheus_config(ctx):
+    name = ctx.host.split(".")[0]
+    alerting = """
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+""" if "alertmanager" in ctx.apps else ""
+    exporters = "".join(f"""
+  - job_name: {app}
+    static_configs:
+      - targets: ["exportarr-{app}:{port}"]
+""" for app, port in EXPORTERS.items() if app in ctx.apps)
+    return GENERATED + f"""global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+rule_files:
+  - /etc/prometheus/alerting_rules.yml
+{alerting}
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # Node Exporter is on the host's network. The Node Exporter Full dashboard expects the job "node".
+  - job_name: node
+    static_configs:
+      - targets: ["host.docker.internal:9100"]
+        labels:
+          instance: {name}
+
+  - job_name: cadvisor
+    static_configs:
+      - targets: ["cadvisor:8080"]
+{exporters}"""
+
+
+def alertmanager_config(ctx):
+    discord = (ctx.appdata / "alertmanager/config/discord_webhook").exists()
+    receivers = """  - name: discord
+    discord_configs:
+      # Saved on the Cockpit Apps page. The webhook URL is a password.
+      - webhook_url_file: /etc/alertmanager/discord_webhook
+""" if discord else """  # No Discord webhook saved on the Cockpit Apps page yet: alerts only show in Alertmanager.
+  - name: nowhere
+"""
+    return GENERATED + f"""route:
+  receiver: {"discord" if discord else "nowhere"}
+  group_by: [alertname, instance]   # one message per problem, not ten
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h               # how often you're reminded while it's still wrong
+  routes:
+    - matchers: ['severity="warning"']
+      repeat_interval: 24h
+
+# A disk that's over 95% full doesn't need a second message saying it's over 85%.
+inhibit_rules:
+  - source_matchers: ['alertname="DiskFull"']
+    target_matchers: ['alertname="DiskUsageHigh"']
+    equal: [instance, mountpoint]
+
+receivers:
+{receivers}"""
+
+
+DS = {"type": "prometheus", "uid": "prometheus"}
+PERCENT_STEPS = [{"color": "green", "value": None}, {"color": "orange", "value": 70}, {"color": "red", "value": 85}]
+NETWORK = 'device!~"lo|veth.*|docker.*|br-.*|tailscale.*"'
+# Containers are named homeserver-<service>-1; the legend shows just the service.
+APP = 'label_replace({0}, "app", "$1", "name", "homeserver-(.+)-1")'
+
+
+def panel(kind, title, targets, pos, unit=None, **defaults):
+    return {"type": kind, "title": title, "datasource": DS, "gridPos": dict(zip("xywh", pos)),
+            "targets": [{"refId": chr(65 + i), "datasource": DS, "expr": expr, "legendFormat": legend}
+                        for i, (expr, legend) in enumerate(targets)],
+            "fieldConfig": {"defaults": {"unit": unit, **defaults}, "overrides": []}, "options": {}}
+
+
+def home_dashboard():
+    """The first thing Grafana shows: the few numbers an owner cares about, in plain words."""
+    used = '100 * (1 - node_filesystem_avail_bytes{%s} / node_filesystem_size_bytes{%s})'
+    gauge = {"min": 0, "max": 100, "thresholds": {"mode": "absolute", "steps": PERCENT_STEPS}}
+    panels = [
+        panel("stat", "Running for", [('time() - node_boot_time_seconds{job="node"}', "")], (0, 0, 4, 5), "s",
+              thresholds={"mode": "absolute", "steps": [{"color": "text", "value": None}]}),
+        panel("gauge", "Processor", [('100 * (1 - avg(rate(node_cpu_seconds_total{job="node",mode="idle"}[$__rate_interval])))', "")],
+              (4, 0, 5, 5), "percent", **gauge),
+        panel("gauge", "Memory", [('100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)', "")],
+              (9, 0, 5, 5), "percent", **gauge),
+        panel("gauge", "System disk", [(used % ('mountpoint="/"', 'mountpoint="/"'), "")], (14, 0, 5, 5), "percent", **gauge),
+        panel("stat", "Problems right now", [('count(ALERTS{alertstate="firing"}) or vector(0)', "")], (19, 0, 5, 5),
+              "none", thresholds={"mode": "absolute", "steps": [{"color": "green", "value": None}, {"color": "red", "value": 1}]}),
+        panel("timeseries", "Processor use", [('100 * (1 - avg(rate(node_cpu_seconds_total{job="node",mode="idle"}[$__rate_interval])))', "Processor")],
+              (0, 5, 12, 8), "percent", min=0, max=100),
+        panel("timeseries", "Memory in use", [('node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes', "In use"),
+                                              ('node_memory_MemTotal_bytes', "Total")], (12, 5, 12, 8), "bytes", min=0),
+        panel("bargauge", "Disk space used", [(used % (DISKS, DISKS), "{{mountpoint}}")], (0, 13, 12, 8), "percent", **gauge),
+        panel("timeseries", "Network", [(f'rate(node_network_receive_bytes_total{{{NETWORK}}}[$__rate_interval]) * 8', "{{device}} in"),
+                                        (f'rate(node_network_transmit_bytes_total{{{NETWORK}}}[$__rate_interval]) * 8', "{{device}} out")],
+              (12, 13, 12, 8), "bps"),
+        panel("timeseries", "Memory per app", [(APP.format('container_memory_working_set_bytes{name=~"homeserver-.+"}'), "{{app}}")],
+              (0, 21, 12, 9), "bytes", min=0),
+        panel("timeseries", "Processor per app",
+              [(APP.format('100 * rate(container_cpu_usage_seconds_total{name=~"homeserver-.+"}[$__rate_interval])'), "{{app}}")],
+              (12, 21, 12, 9), "percent", min=0),
+    ]
+    for i, p in enumerate(panels, 1):
+        p["id"] = i
+    panels[7]["options"] = {"orientation": "horizontal", "displayMode": "gradient"}
+    return {"uid": "home-server", "title": "Home Server", "tags": ["home-server"], "editable": False,
+            "timezone": "browser", "refresh": "1m", "time": {"from": "now-6h", "to": "now"},
+            "schemaVersion": 39, "panels": panels}
+
+
+def grafana_files(ctx):
+    grafana = ctx.appdata / "grafana"
+    ctx.write(grafana / "provisioning/datasources/home-server.yaml", GENERATED + """apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 30s
+""")
+    ctx.write(grafana / "provisioning/dashboards/home-server.yaml", GENERATED + """apiVersion: 1
+providers:
+  - name: home-server
+    folder: Home Server
+    type: file
+    allowUiUpdates: false
+    updateIntervalSeconds: 60
+    options:
+      path: /dashboards
+""")
+    boards = grafana / "dashboards"
+    ctx.write(boards / "home-server.json", json.dumps(home_dashboard(), indent=1))
+    for name, url in DASHBOARDS.items():
+        if (boards / name).exists():
+            continue
+        try:
+            with urllib.request.urlopen(url, timeout=60) as resp:
+                board = json.load(resp)
+        except (OSError, ValueError) as err:
+            print(f"Couldn't download the Grafana dashboard {name} ({err}); trying again on the next update",
+                  file=sys.stderr)
+            continue
+        board["id"] = None
+        ctx.write(boards / name, json.dumps(board))
+    for old in boards.glob("*.json"):
+        if old.name != "home-server.json" and old.name not in DASHBOARDS:
+            old.unlink()
+
+
+def monitoring(ctx):
+    if "prometheus" in ctx.apps:
+        ctx.write(ctx.appdata / "prometheus/config/prometheus.yml", prometheus_config(ctx))
+        ctx.write(ctx.appdata / "prometheus/config/alerting_rules.yml", ALERT_RULES)
+    if "alertmanager" in ctx.apps:
+        ctx.write(ctx.appdata / "alertmanager/config/alertmanager.yml", alertmanager_config(ctx))
+    if "grafana" in ctx.apps:
+        grafana_files(ctx)
+
+
+DISCORD_WEBHOOK = re.compile(r"https://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/api/webhooks/\d+/[\w-]+")
+
+
+def alerts(ctx):
+    url = sys.stdin.readline().strip()
+    if url and not DISCORD_WEBHOOK.fullmatch(url):
+        sys.exit("That isn't a Discord webhook link. In Discord, open the channel's settings, then Integrations, "
+                 "Webhooks, and Copy Webhook URL.")
+    path = ctx.appdata / "alertmanager/config/discord_webhook"
+    if url:
+        ctx.write(path, url)
+        path.chmod(0o600)
+    elif path.exists():
+        path.unlink()
+    monitoring(ctx)
+    if "alertmanager" in ctx.apps:
+        try:
+            call("POST", "http://localhost:9093/-/reload")
+        except OSError:
+            print("Alertmanager isn't running; it uses the new setting when it starts", file=sys.stderr)
+    print("Saved. Alerts now go to Discord." if url else "Saved. Alerts aren't sent anywhere now.")
 
 
 # --- dashboard -----------------------------------------------------------------------------
@@ -399,6 +658,8 @@ def dashboard(ctx):
         server.append({"Your app password": {"icon": "mdi-key", "description": ctx.password}})
     if (ctx.etc / "files-password").exists():
         server.append({"Files password": {"icon": "mdi-key", "description": (ctx.etc / "files-password").read_text()}})
+    if "grafana" in ctx.apps and (ctx.etc / "grafana-password").exists():
+        server.append({"Grafana password": {"icon": "mdi-key", "description": (ctx.etc / "grafana-password").read_text()}})
 
     files = {
         "services.yaml": [{"Server": server}],
@@ -407,7 +668,8 @@ def dashboard(ctx):
             "title": style["title"], "theme": style["theme"], "color": style["color"], "headerStyle": "clean",
             "target": "_blank", "hideVersion": True, "statusStyle": "dot",
             "layout": {"Watch": {"style": "row", "columns": 2}, "Downloads": {"style": "row", "columns": 4},
-                       "Files": {"style": "row", "columns": 1}, "Server": {"style": "row", "columns": 3}}},
+                       "Files": {"style": "row", "columns": 1}, "Server": {"style": "row", "columns": 3},
+                       "Monitoring": {"style": "row", "columns": 3}}},
         "widgets.yaml": [
             {"greeting": {"text_size": "2xl", "text": style["title"]}},
             {"resources": {"cpu": True, "memory": True, "disk": "/srv/data"}},
@@ -734,6 +996,8 @@ def connect_sabnzbd(ctx):
 
 
 def connect(ctx):
+    # First, so an app that fails further down never leaves Grafana on its first-start password.
+    connect_monitoring(ctx)
     if "qbittorrent" in ctx.apps:
         wait("http://localhost:8080")
     if "sabnzbd" in ctx.apps:
@@ -747,6 +1011,50 @@ def connect(ctx):
     for name, step in steps.items():
         if name in ctx.apps and (name in ("prowlarr", "bazarr") or ctx.has_password):
             step(ctx)
+
+
+def connect_monitoring(ctx):
+    # prepare wrote their settings; both read them again without a restart.
+    for name, port in (("prometheus", 9091), ("alertmanager", 9093)):
+        if name in ctx.apps:
+            wait(f"http://localhost:{port}/-/ready")
+            call("POST", f"http://localhost:{port}/-/reload")
+    if "grafana" in ctx.apps and ctx.has_password:
+        connect_grafana(ctx)
+
+
+def connect_grafana(ctx):
+    """Grafana starts with the owner's name and the password "admin"; this gives it the owner's password."""
+    wait("http://localhost:3000/api/health")
+    url = "http://localhost:3000/api/user"
+
+    def auth(password):
+        return {"Authorization": "Basic " + base64.b64encode(f"{ctx.user}:{password}".encode()).decode()}
+
+    def works(password):
+        try:
+            urllib.request.urlopen(urllib.request.Request(url, headers=auth(password)), timeout=30)
+            return True
+        except urllib.error.HTTPError:
+            return False
+
+    if works(ctx.password):
+        return
+    if not works("admin"):
+        print("Grafana already has a password of its own; it keeps it", file=sys.stderr)
+        return
+    for password in (ctx.password, secrets.token_urlsafe(9)):
+        result = call("PUT", url + "/password", {"oldPassword": "admin", "newPassword": password,
+                                                 "confirmNew": password}, auth("admin"), allow_error=True)
+        if works(password):
+            break
+        print(f"Grafana refused the password: {result}", file=sys.stderr)
+    else:
+        sys.exit("Couldn't set Grafana's password")
+    # Like File Browser: a password Grafana won't take is replaced with one shown on the dashboard.
+    if password != ctx.password:
+        ctx.etc.joinpath("grafana-password").write_text(password)
+        ctx.etc.joinpath("grafana-password").chmod(0o600)
 
 
 def link(ctx):
@@ -815,7 +1123,8 @@ def connect_seerr(ctx):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", default="/")
-    steps = {"prepare": prepare, "connect": connect, "link": link, "dashboard": dashboard, "look": look}
+    steps = {"prepare": prepare, "connect": connect, "link": link, "dashboard": dashboard, "look": look,
+             "alerts": alerts}
     parser.add_argument("step", choices=list(steps))
     args = parser.parse_args()
     steps[args.step](Context(args.root))

@@ -33,20 +33,23 @@ set -a
 SRV=/srv
 set +a
 compose() { docker compose -f "$cat/compose.yaml" "$@"; }
-for app in $removed; do
-  if [[ $app == files ]]; then
-    systemctl disable --now smbd.service nmbd.service wsdd2.service 2>/dev/null || true
-    smbpasswd -x "$OWNER" >/dev/null 2>&1 || true
-    awk '/^\[/ { skip = ($0 == "[Media]") } !skip' /etc/samba/smb.conf > /etc/samba/smb.conf.new
-    mv /etc/samba/smb.conf.new /etc/samba/smb.conf
-  else
-    images=$(COMPOSE_PROFILES=$app compose config --images "$app")
-    COMPOSE_PROFILES=$app compose rm --stop --force "$app"
-    docker image rm $images >/dev/null 2>&1 || true
-  fi
-done
+if [[ " $removed " == *" files "* ]]; then
+  systemctl disable --now smbd.service nmbd.service wsdd2.service 2>/dev/null || true
+  smbpasswd -x "$OWNER" >/dev/null 2>&1 || true
+  awk '/^\[/ { skip = ($0 == "[Media]") } !skip' /etc/samba/smb.conf > /etc/samba/smb.conf.new
+  mv /etc/samba/smb.conf.new /etc/samba/smb.conf
+fi
+# Every container the old profiles ran and the new ones don't: the removed apps, and helpers that came
+# with them (Prometheus's exporters, also when only the arr they watch goes).
+old=$(python3 "$cat/apps.py" profiles $APPS) profiles=$(python3 "$cat/apps.py" profiles $new)
+services() { COMPOSE_PROFILES=$1 compose config --services | sort; }
+gone=$(comm -23 <(services "$old") <(services "$profiles") | xargs)
+if [[ -n $gone ]]; then
+  images=$(COMPOSE_PROFILES=$old compose config --images $gone)
+  COMPOSE_PROFILES=$old compose rm --stop --force $gone
+  docker image rm $images >/dev/null 2>&1 || true
+fi
 
-profiles=$(tr ' ' '\n' <<<"$new" | grep -vx files | paste -sd, -)
 printf 'OWNER="%s"\nAPPS="%s"\nCOMPOSE_PROFILES="%s"\n' "$OWNER" "$new" "$profiles" > "$etc/homeserver.env"
 # Bazarr's config follows which of Sonarr and Radarr are installed; it's only read when Bazarr starts.
 [[ " $new " == *" bazarr "* ]] && COMPOSE_PROFILES=bazarr compose stop bazarr >/dev/null 2>&1

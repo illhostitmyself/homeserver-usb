@@ -1,5 +1,5 @@
 {
-  "version": 12,
+  "version": 13,
   "groups": [
     {"name": "Always installed", "description": "Part of the server itself", "always": true,
      "apps": ["homepage", "cockpit", "security-updates"]},
@@ -11,8 +11,18 @@
      "description": "Find, download and file things for you. You add your own sources in Prowlarr and SABnzbd",
      "apps": ["sonarr", "radarr", "chaptarr", "prowlarr", "bazarr", "recyclarr", "qbittorrent", "sabnzbd"]},
     {"name": "Remote access", "description": "Use your apps away from home (needs a free Tailscale account)",
-     "selected": false, "apps": ["tailscale"]}
+     "selected": false, "apps": ["tailscale"]},
+    {"name": "Monitoring",
+     "description": "Charts of how the server is doing, and a message on Discord when something goes wrong",
+     "selected": false, "apps": ["prometheus", "grafana", "alertmanager"]}
   ],
+  "together": {
+    "prometheus-sonarr": ["prometheus", "sonarr"],
+    "prometheus-radarr": ["prometheus", "radarr"],
+    "prometheus-prowlarr": ["prometheus", "prowlarr"],
+    "prometheus-bazarr": ["prometheus", "bazarr"],
+    "prometheus-sabnzbd": ["prometheus", "sabnzbd"]
+  },
   "apps": {
     "homepage": {"name": "Homepage", "cost": [80, 263, 233],
                  "description": "The dashboard with a tile for every app. Shown full screen on this computer"},
@@ -55,6 +65,14 @@
     "sabnzbd": {"name": "SABnzbd", "cost": [66, 185, 67],
                 "description": "Usenet downloader. You add your own Usenet provider in it"},
     "tailscale": {"name": "Tailscale", "cost": [63, 120, 40],
-                  "description": "Reach the dashboard and apps from your phone or laptop anywhere, with a free Tailscale account. No router changes"}
+                  "description": "Reach the dashboard and apps from your phone or laptop anywhere, with a free Tailscale account. No router changes"},
+    "prometheus": {"name": "Prometheus", "cost": [180, 430, 120],
+                   "description": "Measures the server and its apps every 30 seconds and keeps a month of history"},
+    "grafana": {"name": "Grafana", "cost": [508, 1200, 310],
+                "description": "Charts of the server's processor, memory, disks and apps. Adds Prometheus",
+                "needs": ["prometheus"]},
+    "alertmanager": {"name": "Alertmanager", "cost": [44, 90, 15],
+                     "description": "Sends a Discord message when an app stops, a disk is almost full or memory runs low. Adds Prometheus",
+                     "needs": ["prometheus"]}
   }
 }

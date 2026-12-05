@@ -21,7 +21,8 @@ done
 
 declare -A names=([audiobookshelf]=Audiobookshelf [bazarr]=Bazarr [chaptarr]=Chaptarr [filebrowser]="File Browser"
   [files]="Shared folder" [homepage]=Homepage [jellyfin]=Jellyfin [prowlarr]=Prowlarr [qbittorrent]=qBittorrent
-  [radarr]=Radarr [recyclarr]=Recyclarr [sabnzbd]=SABnzbd [seerr]=Seerr [sonarr]=Sonarr)
+  [radarr]=Radarr [recyclarr]=Recyclarr [sabnzbd]=SABnzbd [seerr]=Seerr [sonarr]=Sonarr [tailscale]=Tailscale
+  [prometheus]=Prometheus [grafana]=Grafana [alertmanager]=Alertmanager)
 apps=$(for a in $hs_apps; do printf '%s, ' "${names[$a]:-$a}"; done | sed 's/, $//')
 new=$(cat /usr/share/homeserver/version 2>/dev/null)
 q() { sed 's/[\\"]/\\&/g' <<< "$1"; }

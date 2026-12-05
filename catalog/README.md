@@ -5,7 +5,7 @@ installer and installed servers download. See [Releasing the app catalog](../REA
 
 | File | What it is |
 |---|---|
-| `catalog.json` | Version number, the installer's app checklist, which apps need which, and each app's download, disk and memory size |
+| `catalog.json` | Version number, the installer's app checklist, which apps need which, each app's download, disk and memory size, and `together`: Compose profiles that run only when all their apps are installed (an arr's exporter needs Prometheus too) |
 | `compose.yaml` | Every app as a Docker Compose service with its own profile, each image pinned to a tag and digest |
 | `apps.py` | Reads `catalog.json`: dependency rules, the installer's checklist, and what the Cockpit page shows and plans |
 | `apps.sh` | Adds and removes apps on an installed server (the Cockpit page runs it through `catalog.sh apps`) |

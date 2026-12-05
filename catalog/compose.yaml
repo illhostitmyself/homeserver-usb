@@ -9,6 +9,11 @@
 # The homepage.* labels put each app on the dashboard.
 name: homeserver
 
+# Monitoring: one exporter per arr, turned on by the prometheus-<app> profiles (catalog.json "together").
+x-exportarr: &exportarr
+  image: ghcr.io/onedr0p/exportarr:v2.3.0@sha256:af535d94061cf97a52e1661945ffba78c03f9443eae7c0da1a80a5a4be56b520
+  restart: unless-stopped
+
 x-linuxserver: &linuxserver
   restart: unless-stopped
   environment: &env
@@ -262,3 +267,137 @@ services:
       TS_AUTH_ONCE: "true"
     volumes:
       - ${SRV}/appdata/tailscale:/var/lib/tailscale
+
+  # Monitoring, as in the "monitor your homelab" video: Prometheus scrapes Node Exporter (the machine),
+  # cAdvisor (each container) and exportarr (the arrs); Grafana draws it; Alertmanager sends the alerts.
+  # setup.py writes their settings under /srv/appdata. Port 9090 is Cockpit's, so Prometheus is on 9091.
+  prometheus:
+    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    profiles: [prometheus]
+    restart: unless-stopped
+    user: "${PUID}:${PGID}"
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+      - --storage.tsdb.retention.size=2GB
+      # setup.py reloads the settings with POST /-/reload instead of restarting.
+      - --web.enable-lifecycle
+      # Links in the alert messages point here instead of at the container.
+      - --web.external-url=http://${HOMESERVER_HOST}:9091
+    ports: ["9091:9090"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    volumes:
+      - ${SRV}/appdata/prometheus/config:/etc/prometheus:ro
+      - ${SRV}/appdata/prometheus/data:/prometheus
+    labels:
+      homepage.group: Monitoring
+      homepage.name: Measurements
+      homepage.weight: "20"
+      homepage.icon: prometheus.png
+      homepage.href: http://${HOMESERVER_HOST}:9091
+      homepage.description: Prometheus
+      homepage.widget.type: prometheus
+      homepage.widget.url: http://prometheus:9090
+
+  node-exporter:
+    image: prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe
+    profiles: [prometheus]
+    restart: unless-stopped
+    # Needs the host's namespaces, otherwise it reports on its own empty container.
+    network_mode: host
+    pid: host
+    command: [--path.rootfs=/host]
+    volumes:
+      - /:/host:ro,rslave
+
+  cadvisor:
+    # Releases are on ghcr.io; the old gcr.io builds report no containers on Docker 29+.
+    image: ghcr.io/google/cadvisor:v0.61.1@sha256:4929b70e82079d001d0028b85d6a4dd25ad4666b719455c9542b983489963916
+    profiles: [prometheus]
+    restart: unless-stopped
+    # Only Docker containers, checked every 30 seconds: much lighter on an old laptop.
+    command: [--docker_only=true, --housekeeping_interval=30s, --store_container_labels=false]
+    devices: ["/dev/kmsg:/dev/kmsg"]
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+
+  exportarr-sonarr:
+    <<: *exportarr
+    profiles: [prometheus-sonarr]
+    command: [sonarr]
+    environment: {PORT: "9707", URL: "http://sonarr:8989", APIKEY: "${SONARR_KEY}"}
+
+  exportarr-radarr:
+    <<: *exportarr
+    profiles: [prometheus-radarr]
+    command: [radarr]
+    environment: {PORT: "9708", URL: "http://radarr:7878", APIKEY: "${RADARR_KEY}"}
+
+  exportarr-prowlarr:
+    <<: *exportarr
+    profiles: [prometheus-prowlarr]
+    command: [prowlarr]
+    environment: {PORT: "9710", URL: "http://prowlarr:9696", APIKEY: "${PROWLARR_KEY}"}
+
+  exportarr-bazarr:
+    <<: *exportarr
+    profiles: [prometheus-bazarr]
+    command: [bazarr]
+    environment: {PORT: "9712", URL: "http://bazarr:6767", APIKEY: "${BAZARR_KEY}"}
+
+  exportarr-sabnzbd:
+    <<: *exportarr
+    profiles: [prometheus-sabnzbd]
+    command: [sabnzbd]
+    environment: {PORT: "9711", URL: "http://sabnzbd:8080", APIKEY: "${SABNZBD_KEY}"}
+
+  grafana:
+    image: grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101
+    profiles: [grafana]
+    restart: unless-stopped
+    user: "${PUID}:${PGID}"
+    ports: ["3000:3000"]
+    environment:
+      # Signs in with the owner's name; setup.py replaces the first-start password with theirs.
+      GF_SECURITY_ADMIN_USER: ${OWNER}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /dashboards/home-server.json
+    volumes:
+      - ${SRV}/appdata/grafana/data:/var/lib/grafana
+      - ${SRV}/appdata/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ${SRV}/appdata/grafana/dashboards:/dashboards:ro
+    labels:
+      homepage.group: Monitoring
+      homepage.name: Server health
+      homepage.weight: "10"
+      homepage.icon: grafana.png
+      homepage.href: http://${HOMESERVER_HOST}:3000
+      homepage.description: Grafana. Charts of how the server is doing
+
+  alertmanager:
+    image: prom/alertmanager:v0.35.1@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36
+    profiles: [alertmanager]
+    restart: unless-stopped
+    user: "${PUID}:${PGID}"
+    command: [--config.file=/etc/alertmanager/alertmanager.yml, --storage.path=/alertmanager,
+              "--web.external-url=http://${HOMESERVER_HOST}:9093"]
+    ports: ["9093:9093"]
+    volumes:
+      # Holds discord_webhook too, saved from the Cockpit Apps page.
+      - ${SRV}/appdata/alertmanager/config:/etc/alertmanager:ro
+      - ${SRV}/appdata/alertmanager/data:/alertmanager
+    labels:
+      homepage.group: Monitoring
+      homepage.name: Alerts
+      homepage.weight: "30"
+      homepage.icon: alertmanager.png
+      homepage.href: http://${HOMESERVER_HOST}:9093
+      homepage.description: Alertmanager. What's wrong right now
